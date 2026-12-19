@@ -222,6 +222,16 @@ func Test_withoutTrackingParams(t *testing.T) {
 				want:  "https://www.imdb.com/title/tt1234567/",
 			},
 			{
+				name:  "strips instagram share params",
+				input: "https://www.instagram.com/reel/DaVYQZlER5B/?igsh=a3N5cG0yY3IzMHc5",
+				want:  "https://www.instagram.com/reel/DaVYQZlER5B/",
+			},
+			{
+				name:  "strips legacy instagram share params",
+				input: "https://www.instagram.com/p/BsOGulcndj-/?igshid=abc123",
+				want:  "https://www.instagram.com/p/BsOGulcndj-/",
+			},
+			{
 				name:  "strips facebook click id preserves others",
 				input: "https://example.com/article?fbclid=abc123&page=2",
 				want:  "https://example.com/article?page=2",
@@ -287,6 +297,25 @@ func Test_withoutTrackingParams(t *testing.T) {
 			t.Errorf("unexpected title %q, tracking params may have broken fetch", result[0].Title)
 		}
 	})
+}
+
+func TestCacheExpiration(t *testing.T) {
+	testCases := []struct {
+		name   string
+		result *unfurlResult
+		want   int32
+	}{
+		{"empty result", &unfurlResult{}, 5 * 60},
+		{"Instagram oEmbed", &unfurlResult{Type: "rich", ProviderName: "Instagram"}, 24 * 60 * 60},
+		{"other successful result", &unfurlResult{Title: "Example"}, 0},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cacheExpiration(tc.result); got != tc.want {
+				t.Fatalf("cacheExpiration() = %d, want %d", got, tc.want)
+			}
+		})
+	}
 }
 
 // pipePool implements net.Listener interface and provides a Dial() func to dial

@@ -136,8 +136,10 @@ type unfurlResult struct {
 	idx int
 }
 
+// Empty reports whether unfurl produced no usable metadata; the URL field is
+// ignored as it is always set to the processed url.
 func (u *unfurlResult) Empty() bool {
-	return u.URL == "" && u.Title == "" && u.Type == "" &&
+	return u.Title == "" && u.Type == "" &&
 		u.Description == "" && u.Image == "" && u.EmbedURL == ""
 }
 
@@ -146,7 +148,7 @@ func (u *unfurlResult) normalize() {
 	u.Title = string(b)
 }
 
-func (u *unfurlResult) Merge(u2 *unfurlResult) {
+func (u *unfurlResult) Merge(u2 *unfurlResult, imageBase string) {
 	if u2 == nil {
 		return
 	}
@@ -168,29 +170,17 @@ func (u *unfurlResult) Merge(u2 *unfurlResult) {
 	if u.SiteName == "" {
 		u.SiteName = u2.SiteName
 	}
-	if u.ProviderName == "" {
-		u.ProviderName = u2.ProviderName
-	}
-	u.mergeImageFields(u2)
-	if u.EmbedURL == "" {
-		u.EmbedURL = u2.EmbedURL
-	}
-	if u.EmbedWidth == 0 {
-		u.EmbedWidth = u2.EmbedWidth
-	}
-	if u.EmbedHeight == 0 {
-		u.EmbedHeight = u2.EmbedHeight
-	}
+	u.MergeEmbedFields(u2, imageBase)
 }
 
-func (u *unfurlResult) MergeEmbedFields(u2 *unfurlResult) {
+func (u *unfurlResult) MergeEmbedFields(u2 *unfurlResult, imageBase string) {
 	if u2 == nil {
 		return
 	}
 	if u.ProviderName == "" {
 		u.ProviderName = u2.ProviderName
 	}
-	u.mergeImageFields(u2)
+	u.mergeImageFields(u2, imageBase)
 	if u.EmbedURL == "" {
 		u.EmbedURL = u2.EmbedURL
 	}
@@ -202,43 +192,53 @@ func (u *unfurlResult) MergeEmbedFields(u2 *unfurlResult) {
 	}
 }
 
-func (u *unfurlResult) mergeImageFields(u2 *unfurlResult) {
-	if u2 == nil || u2.Image == "" {
+func (u *unfurlResult) mergeImageFields(u2 *unfurlResult, imageBase string) {
+	if u2.Image == "" {
 		return
 	}
-
-	imageCopied := false
 	if u.Image == "" {
 		u.Image = u2.Image
-		imageCopied = true
+		u.ImageWidth = u2.ImageWidth
+		u.ImageHeight = u2.ImageHeight
+		return
 	}
-	// Keep image dimensions tied to the image URL they describe.
-	if imageCopied || u.sameImageURL(u.Image, u2.Image) {
-		if u.ImageWidth == 0 {
-			u.ImageWidth = u2.ImageWidth
-		}
-		if u.ImageHeight == 0 {
-			u.ImageHeight = u2.ImageHeight
-		}
+	if u.ImageWidth != 0 && u.ImageHeight != 0 {
+		return
+	}
+	if !sameImageURL(imageBase, u.Image, u2.Image) {
+		return
+	}
+	if u.ImageWidth == 0 {
+		u.ImageWidth = u2.ImageWidth
+	}
+	if u.ImageHeight == 0 {
+		u.ImageHeight = u2.ImageHeight
 	}
 }
 
-func (u *unfurlResult) sameImageURL(imageURL, otherImageURL string) bool {
+func sameImageURL(imageBase, imageURL, otherImageURL string) bool {
 	if imageURL == otherImageURL {
 		return true
 	}
-	if u.URL == "" {
-		return false
-	}
-	absImageURL, err := absoluteImageURL(u.URL, imageURL)
+	absImageURL, err := absoluteImageURL(imageBase, imageURL)
 	if err != nil {
 		return false
 	}
-	absOtherImageURL, err := absoluteImageURL(u.URL, otherImageURL)
+	absOtherImageURL, err := absoluteImageURL(imageBase, otherImageURL)
 	if err != nil {
 		return false
 	}
 	return absImageURL == absOtherImageURL
+}
+
+// applyMetadata fills u with fields of metadata retrieved by a FetchFunc
+func (u *unfurlResult) applyMetadata(meta *Metadata) {
+	u.Title = meta.Title
+	u.Type = meta.Type
+	u.Description = meta.Description
+	u.Image = meta.Image
+	u.ImageWidth = meta.ImageWidth
+	u.ImageHeight = meta.ImageHeight
 }
 
 // ConfFunc is used to configure new unfurl handler; such functions should be
@@ -391,14 +391,15 @@ func (h *unfurlHandler) processURL(ctx context.Context, link string) *unfurlResu
 	}
 	var chunk *pageChunk
 	var err error
+	imageBase := link
 	// Optimistically apply oembed logic to url we have, which can only work
 	// for non-minimized urls; however if it works, it'll let us skip fetching
 	// url altogether. This can also somewhat help against sites redirecting to
 	// captchas/login pages when they see requests from non "home ISP"
 	// networks.
-	if endpoint, ok := h.oembedLookupFunc(result.URL); ok {
+	if endpoint, ok := h.lookupOembed(result.URL); ok {
 		if res, err := fetchOembed(ctx, endpoint, h.httpGet, h.embedHostAllowlist); err == nil {
-			result.Merge(res)
+			result.Merge(res, imageBase)
 			goto hasMatch
 		}
 	}
@@ -406,17 +407,14 @@ func (h *unfurlHandler) processURL(ctx context.Context, link string) *unfurlResu
 	if err != nil {
 		if chunk != nil && strings.Contains(chunk.url.Host, "youtube.com") {
 			if meta, ok := youtubeFetcher(ctx, h.HTTPClient, chunk.url); ok && meta.Valid() {
-				result.Title = meta.Title
-				result.Type = meta.Type
-				result.Description = meta.Description
-				result.Image = meta.Image
-				result.ImageWidth = meta.ImageWidth
-				result.ImageHeight = meta.ImageHeight
+				result.applyMetadata(meta)
 				goto hasMatch
 			}
 		}
 		return result
 	}
+	// Relative images belong to the final page. Keep the shared link in result.URL.
+	imageBase = chunk.url.String()
 	if s, err := h.faviconLookup(ctx, chunk); err == nil && s != "" {
 		result.Favicon = s
 	}
@@ -425,23 +423,18 @@ func (h *unfurlHandler) processURL(ctx context.Context, link string) *unfurlResu
 		if !ok || !meta.Valid() {
 			continue
 		}
-		result.Title = meta.Title
-		result.Type = meta.Type
-		result.Description = meta.Description
-		result.Image = meta.Image
-		result.ImageWidth = meta.ImageWidth
-		result.ImageHeight = meta.ImageHeight
+		result.applyMetadata(meta)
 		goto hasMatch
 	}
 
 	if res := openGraphParseHTML(chunk); res != nil {
 		if !blocklisted(h.titleBlocklist, res.Title) {
-			result.Merge(res)
+			result.Merge(res, imageBase)
 			if result.Type != "" && result.Title != "" {
 				if result.EmbedURL == "" && isVideoType(result.Type) {
-					if endpoint, found := chunk.oembedEndpoint(h.oembedLookupFunc); found {
+					if endpoint, found := chunk.oembedEndpoint(h.lookupOembed); found {
 						if res, err := fetchOembed(ctx, endpoint, h.httpGet, h.embedHostAllowlist); err == nil {
-							result.MergeEmbedFields(res)
+							result.MergeEmbedFields(res, imageBase)
 						}
 					}
 				}
@@ -449,20 +442,20 @@ func (h *unfurlHandler) processURL(ctx context.Context, link string) *unfurlResu
 			}
 		}
 	}
-	if endpoint, found := chunk.oembedEndpoint(h.oembedLookupFunc); found {
+	if endpoint, found := chunk.oembedEndpoint(h.lookupOembed); found {
 		if res, err := fetchOembed(ctx, endpoint, h.httpGet, h.embedHostAllowlist); err == nil {
-			result.Merge(res)
+			result.Merge(res, imageBase)
 			goto hasMatch
 		}
 	}
 	if res := basicParseHTML(chunk); res != nil {
 		if !blocklisted(h.titleBlocklist, res.Title) {
-			result.Merge(res)
+			result.Merge(res, imageBase)
 		}
 	}
 
 hasMatch:
-	switch absURL, err := absoluteImageURL(result.URL, result.Image); err {
+	switch absURL, err := absoluteImageURL(imageBase, result.Image); err {
 	case errEmptyImageURL:
 	case nil:
 		switch {
@@ -485,11 +478,14 @@ hasMatch:
 
 	if mc := h.Cache; mc != nil {
 		if cdata, err := json.Marshal(result); err == nil {
-			item := &memcache.Item{Key: mcKey(link), Value: snappy.Encode(nil, cdata)}
+			item := &memcache.Item{
+				Key:        mcKey(link),
+				Value:      snappy.Encode(nil, cdata),
+				Expiration: cacheExpiration(result),
+			}
 			if result.Empty() {
 				// Cache failures briefly to avoid repeatedly hitting sites
 				// that block us. A short TTL ensures we retry eventually.
-				item.Expiration = 300 // 5 minutes
 				h.Log.Printf("Empty result cache for %q", link)
 			} else {
 				h.Log.Printf("Cache update for %q", link)
@@ -498,6 +494,21 @@ hasMatch:
 		}
 	}
 	return result
+}
+
+func cacheExpiration(result *unfurlResult) int32 {
+	if result.Empty() {
+		return 5 * 60
+	}
+	if result.ProviderName == "Instagram" {
+		// Posts can be deleted, made private, or have embeds disabled.
+		return 24 * 60 * 60
+	}
+	return 0
+}
+
+func (h *unfurlHandler) lookupOembed(link string) (string, bool) {
+	return h.oembedLookupFunc(canonicalInstagramOembedURL(link))
 }
 
 // pageChunk describes first chunk of resource
@@ -633,6 +644,8 @@ var trackingParams = map[string]struct{}{
 	"gclsrc":  {},
 	"msclkid": {},
 	"twclid":  {},
+	"igsh":    {},
+	"igshid":  {},
 	// IMDb-specific tracking
 	"ref_":    {},
 	"pf_rd_m": {},
